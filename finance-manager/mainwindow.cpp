@@ -1488,9 +1488,29 @@ void MainWindow::onSaveCurrentFile()
  */
 void MainWindow::onSaveFile()
 {
-    QString initialDir = currentFilePath.isEmpty() ? QDir::homePath() : currentFilePath;
-    QString fileName = QFileDialog::getSaveFileName(this, "Save Expenses Data", initialDir, "Textfile (*.txt);;All Files (*)");
-    if (fileName.isEmpty()) return;
+    const QString initialDir = currentFilePath.isEmpty()
+                                   ? QDir::homePath()
+                                   : QFileInfo(currentFilePath).absolutePath();
+    const QString currentDateStr = QDate::currentDate().toString("yyyy-MM-dd");
+    const QString defaultFileName = QString("Finance_Data_Record_%1.txt").arg(currentDateStr);
+
+    QFileDialog saveDialog(this, "Save Expenses Data");
+    saveDialog.setAcceptMode(QFileDialog::AcceptSave);
+    saveDialog.setFileMode(QFileDialog::AnyFile);
+    saveDialog.setDirectory(initialDir);
+    saveDialog.selectFile(defaultFileName);
+    saveDialog.setNameFilters({"Textfile (*.txt)"});
+    saveDialog.selectNameFilter("Textfile (*.txt)");
+    saveDialog.setDefaultSuffix("txt");
+
+    if (saveDialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const QString fileName = saveDialog.selectedFiles().constFirst();
+    if (fileName.isEmpty()) {
+        return;
+    }
 
     if (saveDatabaseToFile(fileName)) {
         currentFilePath = fileName;
@@ -1593,7 +1613,7 @@ void MainWindow::onPrintDataReport()
                                 : QFileInfo(currentFilePath).absolutePath());
     saveDialog.selectFile(QString("Finance_Data_Report_%1.pdf")
                               .arg(QDate::currentDate().toString("yyyy-MM-dd")));
-    saveDialog.setNameFilters({"Portable Document Format (*.pdf)", "All Files (*)"});
+    saveDialog.setNameFilters({"Portable Document Format (*.pdf)"});
     saveDialog.selectNameFilter("Portable Document Format (*.pdf)");
     saveDialog.setDefaultSuffix("pdf");
 
