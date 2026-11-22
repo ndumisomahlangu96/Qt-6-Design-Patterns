@@ -69,6 +69,16 @@
 #include <QtCharts/QBarSet>
 #include <QtCharts/QBarCategoryAxis>
 
+#include <QPdfWriter>
+#include <QPainter>
+#include <QTextDocument>
+#include <QAbstractTextDocumentLayout>
+#include <QTextBlock>
+#include <QPageSize>
+#include <QPageLayout>
+#include <QMarginsF>
+#include <QFileInfo>
+
 /**
  * @brief Container for descriptive, distributional, and anomaly-detection statistics.
  */
@@ -205,6 +215,7 @@ private slots:
     void onDeleteSelected();
     void onAbout();
     void onSortLedger();
+    void onPrintDataReport();
 
     // --- Ledger Find & Replace ---
     void onToggleFindReplace();
@@ -316,5 +327,12 @@ private:
     static double calculatePercentile(const QVector<double> &sortedValues, double percentile);
     ExpenseStats computeExpenseStats() const;
     void refreshAnomalyHighlighting();
+
+    // --- Data Entry & Ledger UI Widgets ---
+    QAction *PrintDataReport = nullptr;
+
+    // --- PDF Report Helpers ---
+    QImage renderChartViewToImage(QChartView *chartView, const QSize &size);
+    QImage buildDistributionChartImage(const ExpenseStats &stats, const QSize &size);
 };
 #endif // MAINWINDOW_H

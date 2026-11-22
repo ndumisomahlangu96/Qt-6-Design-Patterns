@@ -176,12 +176,24 @@ void MainWindow::setupMenuBar()
     liveFilterAction->setToolTip("Filter ledger and Visual Dashboard in real time by date range, projects, categories, amount range, and keyword");
     connect(liveFilterAction, &QAction::toggled, this, &MainWindow::onToggleLiveFiltering);
 
+    PrintDataReport = new QAction(
+        QIcon::fromTheme("document-print", style->standardIcon(QStyle::SP_FileDialogDetailedView)),
+        "Print Data Report...",
+        this);
+    PrintDataReport->setShortcut(QKeySequence::Print);
+    PrintDataReport->setToolTip("Export a comprehensive PDF data report of the entire database");
+    connect(PrintDataReport, &QAction::triggered, this, &MainWindow::onPrintDataReport);
+
     // --- File Menu ---
     QMenu *fileMenu = menuBar()->addMenu("File");
     fileMenu->addAction(newAction);
     fileMenu->addAction(openAction);
     fileMenu->addAction(saveCurrentAction);
     fileMenu->addAction(saveAction);
+
+    fileMenu->addSeparator();
+
+    fileMenu->addAction(PrintDataReport);
 
     fileMenu->addSeparator();
 
@@ -233,6 +245,7 @@ void MainWindow::setupMenuBar()
     mainToolBar->addSeparator();
 
     // Advanced functions for data analysis.
+    mainToolBar->addAction(findAction);
     mainToolBar->addAction(liveFilterAction);
 }
 
@@ -822,14 +835,38 @@ void MainWindow::setListItemsChecked(QListWidget *listWidget, Qt::CheckState sta
  */
 void MainWindow::onToggleLiveFiltering(bool checked)
 {
-    filterPanelWidget->setVisible(checked);
-    expenseProxyModel->setFilteringEnabled(checked);
+    if (!filterPanelWidget || !expenseProxyModel) {
+        return;
+    }
+
+    // Invalidate stale proxy indices and active selection before row mapping changes
+    currentMatches.clear();
+    currentMatchIndex = -1;
+    if (ledgerView) {
+        ledgerView->clearSelection();
+        ledgerView->setCurrentIndex(QModelIndex());
+    }
 
     if (checked) {
+        filterPanelWidget->setVisible(true);
+
+        // Sync UI controls and push criteria while filtering is still off (single invalidation)
         syncFilterControlsWithDatabase(false);
-        onFilterCriteriaChanged();
+        filterStartDateEdit->setEnabled(filterDateEnabledCheck->isChecked());
+        filterEndDateEdit->setEnabled(filterDateEnabledCheck->isChecked());
+
+        expenseProxyModel->setFilteringEnabled(true);
+        updateChart();
+        if (findReplaceWidget && findReplaceWidget->isVisible()) {
+            performSearch();
+        }
         statusBar()->showMessage("Live Multi-Criteria Filtering active.", 3000);
     } else {
+        // Disable proxy filtering first so focus-out signals from hidden widgets
+        // cannot trigger a redundant filtered update
+        expenseProxyModel->setFilteringEnabled(false);
+        filterPanelWidget->setVisible(false);
+
         updateChart();
         updateFilterStatusLabel();
         if (findReplaceWidget && findReplaceWidget->isVisible()) {
@@ -844,14 +881,20 @@ void MainWindow::onToggleLiveFiltering(bool checked)
  */
 void MainWindow::onFilterCriteriaChanged()
 {
+    if (!expenseProxyModel || !filterPanelWidget) {
+        return;
+    }
+
     filterStartDateEdit->setEnabled(filterDateEnabledCheck->isChecked());
     filterEndDateEdit->setEnabled(filterDateEnabledCheck->isChecked());
 
     applyFilterCriteriaToProxy();
-    updateChart();
 
-    if (findReplaceWidget && findReplaceWidget->isVisible()) {
-        performSearch();
+    if (expenseProxyModel->isFilteringEnabled()) {
+        updateChart();
+        if (findReplaceWidget && findReplaceWidget->isVisible()) {
+            performSearch();
+        }
     }
 }
 
@@ -1068,6 +1111,127 @@ void MainWindow::refreshAnomalyHighlighting()
 }
 
 /**
+ * @brief Renders a live QChartView to a high-resolution QImage, even if its tab is hidden.
+ */
+QImage MainWindow::renderChartViewToImage(QChartView *chartView, const QSize &size)
+{
+    QImage image(size, QImage::Format_ARGB32);
+    image.fill(Qt::white);
+
+    if (!chartView || !chartView->chart()) {
+        return image;
+    }
+
+    QChart *chart = chartView->chart();
+    const QChart::AnimationOptions prevAnim = chart->animationOptions();
+    const QSize prevViewSize = chartView->size();
+
+    chart->setAnimationOptions(QChart::NoAnimation);
+    chartView->resize(size);
+    chart->resize(size);
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    chartView->render(&painter);
+    painter.end();
+
+    if (prevViewSize.isValid() && !prevViewSize.isEmpty()) {
+        chartView->resize(prevViewSize);
+        chart->resize(prevViewSize);
+    }
+    chart->setAnimationOptions(prevAnim);
+    return image;
+}
+
+/**
+ * @brief Builds an off-screen frequency histogram matching onShowStatisticalDistribution() and renders it to QImage.
+ */
+QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const QSize &size)
+{
+    QImage image(size, QImage::Format_ARGB32);
+    image.fill(Qt::white);
+
+    if (stats.count == 0) {
+        return image;
+    }
+
+    const double range = stats.max - stats.min;
+    const int binCount = (range < 1e-9)
+                             ? 1
+                             : std::clamp(static_cast<int>(std::ceil(std::log2(stats.count) + 1.0)), 4, 10);
+
+    QVector<int> binCounts(binCount, 0);
+    QStringList binLabels;
+
+    if (binCount == 1) {
+        binCounts[0] = stats.count;
+        binLabels << QString("R %1").arg(stats.min, 0, 'f', 2);
+    } else {
+        const double binWidth = range / static_cast<double>(binCount);
+        for (int i = 0; i < binCount; ++i) {
+            const double low = stats.min + i * binWidth;
+            const double high = (i == binCount - 1) ? stats.max : (low + binWidth);
+            binLabels << QString("R %1-%2").arg(low, 0, 'f', 0).arg(high, 0, 'f', 0);
+        }
+
+        for (double val : stats.sortedAmounts) {
+            int idx = static_cast<int>((val - stats.min) / binWidth);
+            if (idx >= binCount) {
+                idx = binCount - 1;
+            }
+            binCounts[idx]++;
+        }
+    }
+
+    QBarSet *freqSet = new QBarSet("Transaction Frequency");
+    int maxFreq = 0;
+    for (int c : binCounts) {
+        *freqSet << c;
+        if (c > maxFreq) {
+            maxFreq = c;
+        }
+    }
+
+    QBarSeries *histSeries = new QBarSeries();
+    histSeries->append(freqSet);
+
+    QChart *histChart = new QChart();
+    histChart->addSeries(histSeries);
+    histChart->setTitle("Expense Amount Frequency Distribution");
+    histChart->setAnimationOptions(QChart::NoAnimation);
+    histChart->legend()->setVisible(false);
+
+    QBarCategoryAxis *histAxisX = new QBarCategoryAxis();
+    histAxisX->append(binLabels);
+    histAxisX->setTitleText("Amount Range (ZAR)");
+    histChart->addAxis(histAxisX, Qt::AlignBottom);
+    histSeries->attachAxis(histAxisX);
+
+    QValueAxis *histAxisY = new QValueAxis();
+    histAxisY->setLabelFormat("%d");
+    histAxisY->setRange(0, std::max(1, maxFreq + 1));
+    histAxisY->setTitleText("Number of Transactions");
+    histChart->addAxis(histAxisY, Qt::AlignLeft);
+    histSeries->attachAxis(histAxisY);
+
+    QChartView histView(histChart);
+    histView.setRenderHint(QPainter::Antialiasing, true);
+    histView.resize(size);
+    histChart->resize(size);
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    histView.render(&painter);
+    painter.end();
+
+    return image;
+}
+
+/**
  * @brief Inserts a new expense record from the Data Entry form into SQLite.
  */
 void MainWindow::onAddExpenseClicked()
@@ -1119,13 +1283,11 @@ void MainWindow::updateChart()
         return;
     }
 
-    // Disable chart animations while actively scrubbing sliders for smooth 60fps feedback
-    const bool isScrubbing = (minAmountSlider && minAmountSlider->isSliderDown()) ||
-                             (maxAmountSlider && maxAmountSlider->isSliderDown());
-    const QChart::AnimationOptions animOpt = isScrubbing ? QChart::NoAnimation : QChart::SeriesAnimations;
-    pieChart->setAnimationOptions(animOpt);
-    lineChart->setAnimationOptions(animOpt);
-    barChart->setAnimationOptions(animOpt);
+    // Stop and disable animations before clearing series to avoid dangling
+    // animation references inside Qt Charts during rapid rebuilds
+    pieChart->setAnimationOptions(QChart::NoAnimation);
+    lineChart->setAnimationOptions(QChart::NoAnimation);
+    barChart->setAnimationOptions(QChart::NoAnimation);
 
     const bool isFiltered = expenseProxyModel->isFilteringEnabled();
     pieChart->setTitle(isFiltered ? "Expenses by Category (Filtered)" : "Expenses by Category");
@@ -1136,7 +1298,6 @@ void MainWindow::updateChart()
     categorySeries->clear();
     timeSeries->clear();
     barSeries->clear();
-    barAxisX->clear();
 
     QMap<QString, double> categoryTotals;
     QMap<QDate, double> dailyTotals;
@@ -1165,12 +1326,13 @@ void MainWindow::updateChart()
 
     // 1. Pie Chart: Aggregate spending per category
     for (auto it = categoryTotals.constBegin(); it != categoryTotals.constEnd(); ++it) {
-        QPieSlice *slice = categorySeries->append(it.key(), it.value());
-        slice->setLabelVisible(true);
-        slice->setLabel(QString("%1: R %2").arg(it.key()).arg(it.value(), 0, 'f', 2));
+        if (QPieSlice *slice = categorySeries->append(it.key(), it.value())) {
+            slice->setLabelVisible(true);
+            slice->setLabel(QString("%1: R %2").arg(it.key()).arg(it.value(), 0, 'f', 2));
+        }
     }
 
-    // 2. Line Chart: Daily spending totals over time (QMap<QDate, double> is naturally sorted ascending)
+    // 2. Line Chart: Daily spending totals over time
     double maxDailyAmount = 0.0;
     QDateTime minDate;
     QDateTime maxDate;
@@ -1205,10 +1367,11 @@ void MainWindow::updateChart()
         return QString::localeAwareCompare(a, b) < 0;
     });
 
+    // Replace categories atomically instead of clear() + append() on an attached axis
     if (!projectNames.isEmpty()) {
-        barAxisX->append(projectNames);
+        barAxisX->setCategories(projectNames);
     } else {
-        barAxisX->append(isFiltered ? "No Matching Records" : "No Projects");
+        barAxisX->setCategories({isFiltered ? "No Matching Records" : "No Projects"});
     }
 
     double maxBarHeight = 0.0;
@@ -1402,6 +1565,509 @@ void MainWindow::onSortLedger()
 
         expenseProxyModel->sort(columnIndex, (reply == QMessageBox::Yes) ? Qt::AscendingOrder : Qt::DescendingOrder);
     }
+}
+
+/**
+ * @brief Exports a comprehensive PDF report of the entire database with a Table of Contents,
+ *        Total Spending, Ledger Statistics, Statistical Distribution, Anomaly Detection,
+ *        all Visual Dashboard graphs, and the complete Ledger Report.
+ */
+void MainWindow::onPrintDataReport()
+{
+    fetchAllModelRows();
+
+    if (!expenseModel || expenseModel->rowCount() == 0) {
+        QMessageBox::information(this, "Print Data Report",
+                                 "The database is currently empty. Add or import expense records before generating a report.");
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Standard Save File Dialog (automatically defaulted to PDF)
+    // -------------------------------------------------------------------------
+    QFileDialog saveDialog(this, "Save Data Report");
+    saveDialog.setAcceptMode(QFileDialog::AcceptSave);
+    saveDialog.setFileMode(QFileDialog::AnyFile);
+    saveDialog.setDirectory(currentFilePath.isEmpty()
+                                ? QDir::homePath()
+                                : QFileInfo(currentFilePath).absolutePath());
+    saveDialog.selectFile(QString("Finance_Data_Report_%1.pdf")
+                              .arg(QDate::currentDate().toString("yyyy-MM-dd")));
+    saveDialog.setNameFilters({"Portable Document Format (*.pdf)", "All Files (*)"});
+    saveDialog.selectNameFilter("Portable Document Format (*.pdf)");
+    saveDialog.setDefaultSuffix("pdf");
+
+    if (saveDialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    QString filePath = saveDialog.selectedFiles().constFirst();
+    if (filePath.isEmpty()) {
+        return;
+    }
+    if (QFileInfo(filePath).suffix().compare("pdf", Qt::CaseInsensitive) != 0) {
+        filePath += ".pdf";
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Collect Whole-Database Records & Compute Comprehensive Statistics
+    // -------------------------------------------------------------------------
+    struct ReportRecord {
+        QString date;
+        QString project;
+        QString category;
+        QString description;
+        double amount = 0.0;
+    };
+
+    QVector<ReportRecord> records;
+    records.reserve(expenseModel->rowCount());
+
+    QMap<QString, double> categoryTotals;
+    QMap<QString, int> categoryCounts;
+    QMap<QString, double> projectTotals;
+    QMap<QString, int> projectCounts;
+    QDate minDate;
+    QDate maxDate;
+
+    ExpenseStats stats;
+    stats.sortedAmounts.reserve(expenseModel->rowCount());
+
+    for (int row = 0; row < expenseModel->rowCount(); ++row) {
+        ReportRecord rec;
+        rec.date        = expenseModel->data(expenseModel->index(row, 1), Qt::DisplayRole).toString();
+        rec.project     = expenseModel->data(expenseModel->index(row, 2), Qt::DisplayRole).toString();
+        rec.category    = expenseModel->data(expenseModel->index(row, 3), Qt::DisplayRole).toString();
+        rec.description = expenseModel->data(expenseModel->index(row, 4), Qt::DisplayRole).toString();
+        rec.amount      = expenseModel->data(expenseModel->index(row, 5), Qt::EditRole).toDouble();
+        records.append(rec);
+
+        stats.sortedAmounts.append(rec.amount);
+        stats.sum += rec.amount;
+
+        categoryTotals[rec.category] += rec.amount;
+        categoryCounts[rec.category]++;
+        projectTotals[rec.project] += rec.amount;
+        projectCounts[rec.project]++;
+
+        const QDate d = QDate::fromString(rec.date, "yyyy-MM-dd");
+        if (d.isValid()) {
+            if (!minDate.isValid() || d < minDate) minDate = d;
+            if (!maxDate.isValid() || d > maxDate) maxDate = d;
+        }
+    }
+
+    std::sort(stats.sortedAmounts.begin(), stats.sortedAmounts.end());
+    stats.count  = stats.sortedAmounts.size();
+    stats.min    = stats.sortedAmounts.first();
+    stats.max    = stats.sortedAmounts.last();
+    stats.mean   = stats.sum / static_cast<double>(stats.count);
+    stats.q1     = calculatePercentile(stats.sortedAmounts, 0.25);
+    stats.median = calculatePercentile(stats.sortedAmounts, 0.50);
+    stats.q3     = calculatePercentile(stats.sortedAmounts, 0.75);
+    stats.iqr    = stats.q3 - stats.q1;
+
+    double sumSqDiff = 0.0;
+    for (double val : stats.sortedAmounts) {
+        const double diff = val - stats.mean;
+        sumSqDiff += diff * diff;
+    }
+    stats.stdDev          = std::sqrt(sumSqDiff / static_cast<double>(stats.count));
+    stats.zLowerThreshold = stats.mean - 2.0 * stats.stdDev;
+    stats.zUpperThreshold = stats.mean + 2.0 * stats.stdDev;
+    stats.iqrUpperFence   = stats.q3 + 1.5 * stats.iqr;
+
+    constexpr double eps = 1e-9;
+    auto isOutlier = [&](double val, QString *reasonOut = nullptr) -> bool {
+        const bool isZ   = (stats.stdDev > eps) && (std::abs(val - stats.mean) > (2.0 * stats.stdDev + eps));
+        const bool isIqr = val > (stats.iqrUpperFence + eps);
+        if (reasonOut && (isZ || isIqr)) {
+            QStringList reasons;
+            if (isZ) {
+                const double z = (val - stats.mean) / stats.stdDev;
+                reasons << QString("|z| = %1 (> 2σ)").arg(std::abs(z), 0, 'f', 2);
+            }
+            if (isIqr) {
+                reasons << QString("> Q3 + 1.5×IQR (R %1)").arg(stats.iqrUpperFence, 0, 'f', 2);
+            }
+            *reasonOut = reasons.join("; ");
+        }
+        return isZ || isIqr;
+    };
+
+    struct AnomalyEntry {
+        ReportRecord rec;
+        QString reason;
+    };
+    QVector<AnomalyEntry> anomalies;
+    for (const ReportRecord &rec : records) {
+        QString reason;
+        if (isOutlier(rec.amount, &reason)) {
+            stats.outlierCount++;
+            anomalies.append({rec, reason});
+        }
+    }
+
+    QString topCategory = "N/A";
+    int maxCatCount = 0;
+    for (auto it = categoryCounts.constBegin(); it != categoryCounts.constEnd(); ++it) {
+        if (it.value() > maxCatCount) {
+            maxCatCount = it.value();
+            topCategory = it.key();
+        }
+    }
+
+    QString topProject = "N/A";
+    int maxProjCount = 0;
+    for (auto it = projectCounts.constBegin(); it != projectCounts.constEnd(); ++it) {
+        if (it.value() > maxProjCount) {
+            maxProjCount = it.value();
+            topProject = it.key();
+        }
+    }
+
+    QString skewLabel = "Approximately Symmetric";
+    if (stats.stdDev > eps) {
+        if (stats.mean > stats.median + 0.25 * stats.stdDev) {
+            skewLabel = "Right-Skewed (High-Value Tail)";
+        } else if (stats.mean < stats.median - 0.25 * stats.stdDev) {
+            skewLabel = "Left-Skewed (Low-Value Tail)";
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Capture All Visual Dashboard Graphs (Ensuring Whole-Database Data)
+    // -------------------------------------------------------------------------
+    const bool wasFiltered = expenseProxyModel && expenseProxyModel->isFilteringEnabled();
+    if (wasFiltered) {
+        expenseProxyModel->setFilteringEnabled(false);
+        updateChart();
+    }
+
+    const QSize chartSize(920, 480);
+    const QImage pieImage  = renderChartViewToImage(pieChartView, chartSize);
+    const QImage lineImage = renderChartViewToImage(lineChartView, chartSize);
+    const QImage barImage  = renderChartViewToImage(barChartView, chartSize);
+    const QImage distImage = buildDistributionChartImage(stats, chartSize);
+
+    if (wasFiltered) {
+        expenseProxyModel->setFilteringEnabled(true);
+        updateChart();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Configure QPdfWriter & Printable Page Geometry
+    // -------------------------------------------------------------------------
+    QPdfWriter pdfWriter(filePath);
+    pdfWriter.setPageSize(QPageSize(QPageSize::A4));
+    pdfWriter.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout::Millimeter);
+    pdfWriter.setResolution(150);
+    pdfWriter.setTitle("Finance Manager - Comprehensive Database Report");
+    pdfWriter.setCreator("Finance Manager");
+
+    const qreal pageWidth     = pdfWriter.width();
+    const qreal pageHeight    = pdfWriter.height();
+    const qreal headerHeight  = 55.0;
+    const qreal footerHeight  = 45.0;
+    const qreal contentHeight = pageHeight - headerHeight - footerHeight;
+    const int chartDisplayW   = static_cast<int>(pageWidth * 0.94);
+
+    // -------------------------------------------------------------------------
+    // 5. Build HTML Template with TOC Placeholders
+    // -------------------------------------------------------------------------
+    const QStringList sectionTitles = {
+        "1. Executive Summary & Total Spending",
+        "2. Ledger Statistics",
+        "3. Statistical Distribution",
+        "4. Anomaly Detection",
+        "5. Visual Dashboard Graphs",
+        "6. Complete Ledger Report"
+    };
+
+    const QString generatedAt = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+    const QString dateRangeStr = (minDate.isValid() && maxDate.isValid())
+                                     ? QString("%1 to %2").arg(minDate.toString("yyyy-MM-dd"), maxDate.toString("yyyy-MM-dd"))
+                                     : "N/A";
+
+    auto buildReportHtml = [&](const QVector<int> &sectionPages) -> QString {
+        QString html;
+        html += R"(
+        <html>
+        <head>
+        <style>
+            body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 9.5pt; color: #222222; }
+            h1 { font-size: 20pt; color: #1B365D; margin-bottom: 4px; }
+            h2 { font-size: 13pt; color: #1B365D; border-bottom: 1.5px solid #1B365D; padding-bottom: 3px; margin-top: 14px; margin-bottom: 8px; }
+            h3 { font-size: 10.5pt; color: #2C5282; margin-top: 10px; margin-bottom: 4px; }
+            p  { margin: 4px 0 8px 0; line-height: 1.35; }
+            table { width: 100%; border-collapse: collapse; margin-top: 6px; margin-bottom: 12px; }
+            th { background-color: #1B365D; color: #FFFFFF; font-weight: bold; text-align: left; padding: 6px 8px; border: 1px solid #1B365D; }
+            td { padding: 5px 8px; border: 1px solid #D0D7DE; }
+            .alt td { background-color: #F6F8FA; }
+            .num { text-align: right; }
+            .outlier td { background-color: #FFDCDC; color: #870000; }
+            .total-row td { background-color: #EBF1F6; font-weight: bold; border-top: 2px solid #1B365D; }
+            .meta { color: #555555; font-size: 9pt; margin-bottom: 16px; }
+            .kpi-table td { background-color: #F4F7FA; border: 1px solid #CBD5E1; padding: 8px 10px; }
+            .kpi-label { font-size: 8pt; color: #4A5568; text-transform: uppercase; }
+            .kpi-val { font-size: 13pt; font-weight: bold; color: #1B365D; }
+            .chart-box { text-align: center; margin: 8px 0 14px 0; }
+            .toc-table td { border: none; border-bottom: 1px dotted #94A3B8; padding: 7px 4px; font-size: 10.5pt; }
+            .page-break { page-break-before: always; }
+        </style>
+        </head>
+        <body>
+        )";
+
+        // --- Cover Banner & Table of Contents (Page 1) ---
+        html += "<h1>Finance Manager — Database Data Report</h1>";
+        html += QString("<p class='meta'><b>Generated:</b> %1 &nbsp;|&nbsp; <b>Date Range:</b> %2 &nbsp;|&nbsp; "
+                        "<b>Total Records:</b> %3 &nbsp;|&nbsp; <b>Scope:</b> Complete Database</p>")
+                    .arg(generatedAt.toHtmlEscaped(), dateRangeStr.toHtmlEscaped())
+                    .arg(stats.count);
+
+        html += "<h2>Table of Contents</h2>";
+        html += "<table class='toc-table'>";
+        html += "<tr><th style='width:85%;'>Section</th><th class='num' style='width:15%;'>Page</th></tr>";
+        for (int i = 0; i < sectionTitles.size(); ++i) {
+            const QString pageLabel = (i < sectionPages.size() && sectionPages[i] > 0)
+            ? QString::number(sectionPages[i])
+            : "—";
+            html += QString("<tr><td>%1</td><td class='num'><b>%2</b></td></tr>")
+                        .arg(sectionTitles[i].toHtmlEscaped(), pageLabel);
+        }
+        html += "</table>";
+
+        // --- Section 1: Executive Summary & Total Spending ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[0].toHtmlEscaped());
+        html += "<table class='kpi-table'><tr>";
+        html += QString("<td><div class='kpi-label'>Total Spending</div><div class='kpi-val'>R %1</div></td>").arg(stats.sum, 0, 'f', 2);
+        html += QString("<td><div class='kpi-label'>Transactions</div><div class='kpi-val'>%1</div></td>").arg(stats.count);
+        html += QString("<td><div class='kpi-label'>Projects</div><div class='kpi-val'>%1</div></td>").arg(projectTotals.size());
+        html += QString("<td><div class='kpi-label'>Categories</div><div class='kpi-val'>%1</div></td>").arg(categoryTotals.size());
+        html += QString("<td><div class='kpi-label'>Flagged Anomalies</div><div class='kpi-val'>%1</div></td>").arg(stats.outlierCount);
+        html += "</tr></table>";
+
+        html += "<h3>Spending Breakdown by Category</h3>";
+        html += "<table><tr><th>Category</th><th class='num'>Entries</th><th class='num'>Total Spend (ZAR)</th><th class='num'>Share (%)</th></tr>";
+        int rowIdx = 0;
+        for (auto it = categoryTotals.constBegin(); it != categoryTotals.constEnd(); ++it, ++rowIdx) {
+            const double pct = (stats.sum > eps) ? (it.value() / stats.sum * 100.0) : 0.0;
+            html += QString("<tr class='%1'><td>%2</td><td class='num'>%3</td><td class='num'>R %4</td><td class='num'>%5%</td></tr>")
+                        .arg((rowIdx % 2 == 1) ? "alt" : "")
+                        .arg(it.key().toHtmlEscaped())
+                        .arg(categoryCounts.value(it.key()))
+                        .arg(it.value(), 0, 'f', 2)
+                        .arg(pct, 0, 'f', 1);
+        }
+        html += "</table>";
+
+        html += "<h3>Spending Breakdown by Project / Site</h3>";
+        html += "<table><tr><th>Project / Site</th><th class='num'>Entries</th><th class='num'>Total Spend (ZAR)</th><th class='num'>Share (%)</th></tr>";
+        rowIdx = 0;
+        for (auto it = projectTotals.constBegin(); it != projectTotals.constEnd(); ++it, ++rowIdx) {
+            const double pct = (stats.sum > eps) ? (it.value() / stats.sum * 100.0) : 0.0;
+            html += QString("<tr class='%1'><td>%2</td><td class='num'>%3</td><td class='num'>R %4</td><td class='num'>%5%</td></tr>")
+                        .arg((rowIdx % 2 == 1) ? "alt" : "")
+                        .arg(it.key().toHtmlEscaped())
+                        .arg(projectCounts.value(it.key()))
+                        .arg(it.value(), 0, 'f', 2)
+                        .arg(pct, 0, 'f', 1);
+        }
+        html += "</table>";
+
+        // --- Section 2: Ledger Statistics ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[1].toHtmlEscaped());
+        html += "<table><tr><th style='width:55%;'>Metric</th><th class='num' style='width:45%;'>Value</th></tr>";
+        auto addStatRow = [&](const QString &label, const QString &val, bool alt) {
+            html += QString("<tr class='%1'><td>%2</td><td class='num'>%3</td></tr>")
+            .arg(alt ? "alt" : "", label.toHtmlEscaped(), val.toHtmlEscaped());
+        };
+        addStatRow("Total Records Analyzed", QString::number(stats.count), false);
+        addStatRow("Total Spend", QString("R %1").arg(stats.sum, 0, 'f', 2), true);
+        addStatRow("Mean (μ)", QString("R %1").arg(stats.mean, 0, 'f', 2), false);
+        addStatRow("Median (Q2)", QString("R %1").arg(stats.median, 0, 'f', 2), true);
+        addStatRow("Standard Deviation (σ)", QString("R %1").arg(stats.stdDev, 0, 'f', 2), false);
+        addStatRow("First Quartile (Q1)", QString("R %1").arg(stats.q1, 0, 'f', 2), true);
+        addStatRow("Third Quartile (Q3)", QString("R %1").arg(stats.q3, 0, 'f', 2), false);
+        addStatRow("Interquartile Range (IQR)", QString("R %1").arg(stats.iqr, 0, 'f', 2), true);
+        addStatRow("Minimum Expense", QString("R %1").arg(stats.min, 0, 'f', 2), false);
+        addStatRow("Maximum Expense", QString("R %1").arg(stats.max, 0, 'f', 2), true);
+        addStatRow("Most Frequent Category", QString("%1 (%2 entries)").arg(topCategory).arg(maxCatCount), false);
+        addStatRow("Most Frequent Project", QString("%1 (%2 entries)").arg(topProject).arg(maxProjCount), true);
+        html += "</table>";
+
+        // --- Section 3: Statistical Distribution ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[2].toHtmlEscaped());
+        html += QString("<p><b>Distribution Profile:</b> %1 &nbsp;|&nbsp; "
+                        "<b>Mean (μ):</b> R %2 &nbsp;|&nbsp; <b>Median:</b> R %3 &nbsp;|&nbsp; "
+                        "<b>Std Dev (σ):</b> R %4 &nbsp;|&nbsp; <b>IQR:</b> R %5</p>")
+                    .arg(skewLabel.toHtmlEscaped())
+                    .arg(stats.mean, 0, 'f', 2)
+                    .arg(stats.median, 0, 'f', 2)
+                    .arg(stats.stdDev, 0, 'f', 2)
+                    .arg(stats.iqr, 0, 'f', 2);
+        html += QString("<div class='chart-box'><img src='report://dist' width='%1' /></div>").arg(chartDisplayW);
+
+        // --- Section 4: Anomaly Detection ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[3].toHtmlEscaped());
+        html += QString("<p><b>Detection Rules:</b> Z-Score |x − μ| &gt; 2σ (outside R %1 – R %2) "
+                        "<b>OR</b> Tukey Upper Fence x &gt; Q3 + 1.5×IQR (above R %3).<br>"
+                        "<b>Flagged Outliers:</b> %4 of %5 records (%6%).</p>")
+                    .arg(std::max(0.0, stats.zLowerThreshold), 0, 'f', 2)
+                    .arg(stats.zUpperThreshold, 0, 'f', 2)
+                    .arg(stats.iqrUpperFence, 0, 'f', 2)
+                    .arg(stats.outlierCount)
+                    .arg(stats.count)
+                    .arg(stats.count > 0 ? (100.0 * stats.outlierCount / stats.count) : 0.0, 0, 'f', 1);
+
+        if (anomalies.isEmpty()) {
+            html += "<p>No anomalous transactions were detected under the active statistical thresholds.</p>";
+        } else {
+            html += "<table><thead><tr><th>Date</th><th>Project / Site</th><th>Category</th><th>Description</th>"
+                    "<th class='num'>Amount</th><th>Trigger Reason</th></tr></thead><tbody>";
+            for (const AnomalyEntry &a : anomalies) {
+                html += QString("<tr class='outlier'><td>%1</td><td>%2</td><td>%3</td><td>%4</td>"
+                                "<td class='num'>R %5</td><td>%6</td></tr>")
+                            .arg(a.rec.date.toHtmlEscaped(),
+                                 a.rec.project.toHtmlEscaped(),
+                                 a.rec.category.toHtmlEscaped(),
+                                 a.rec.description.toHtmlEscaped())
+                            .arg(a.rec.amount, 0, 'f', 2)
+                            .arg(a.reason.toHtmlEscaped());
+            }
+            html += "</tbody></table>";
+        }
+
+        // --- Section 5: Visual Dashboard Graphs ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[4].toHtmlEscaped());
+        html += "<h3>5.1 Expenses by Category (Pie Chart)</h3>";
+        html += QString("<div class='chart-box'><img src='report://pie' width='%1' /></div>").arg(chartDisplayW);
+
+        html += "<h3>5.2 Cash Flow Over Time (Line Chart)</h3>";
+        html += QString("<div class='chart-box'><img src='report://line' width='%1' /></div>").arg(chartDisplayW);
+
+        html += "<div class='page-break'></div>";
+        html += "<h3>5.3 Expenses Grouped by Project &amp; Category (Stacked Bar Chart)</h3>";
+        html += QString("<div class='chart-box'><img src='report://bar' width='%1' /></div>").arg(chartDisplayW);
+
+        // --- Section 6: Complete Ledger Report ---
+        html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[5].toHtmlEscaped());
+        html += "<table><thead><tr><th>Date</th><th>Project / Site</th><th>Category</th><th>Description</th>"
+                "<th class='num'>Amount (ZAR)</th></tr></thead><tbody>";
+        for (int i = 0; i < records.size(); ++i) {
+            const ReportRecord &r = records[i];
+            const bool flagged = isOutlier(r.amount);
+            const QString rowClass = flagged ? "outlier" : ((i % 2 == 1) ? "alt" : "");
+            html += QString("<tr class='%1'><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td class='num'>R %6</td></tr>")
+                        .arg(rowClass,
+                             r.date.toHtmlEscaped(),
+                             r.project.toHtmlEscaped(),
+                             r.category.toHtmlEscaped(),
+                             r.description.toHtmlEscaped())
+                        .arg(r.amount, 0, 'f', 2);
+        }
+        html += QString("<tr class='total-row'><td colspan='4'>Grand Total (%1 records)</td><td class='num'>R %2</td></tr>")
+                    .arg(stats.count)
+                    .arg(stats.sum, 0, 'f', 2);
+        html += "</tbody></table></body></html>";
+        return html;
+    };
+
+    // -------------------------------------------------------------------------
+    // 6. Pass 1: Measure Exact Page Number for Every Section Heading
+    // -------------------------------------------------------------------------
+    auto configureDocument = [&](QTextDocument &doc, const QString &htmlContent) {
+        doc.documentLayout()->setPaintDevice(&pdfWriter);
+        doc.setDocumentMargin(0.0);
+        doc.addResource(QTextDocument::ImageResource, QUrl("report://pie"), pieImage);
+        doc.addResource(QTextDocument::ImageResource, QUrl("report://line"), lineImage);
+        doc.addResource(QTextDocument::ImageResource, QUrl("report://bar"), barImage);
+        doc.addResource(QTextDocument::ImageResource, QUrl("report://dist"), distImage);
+        doc.setHtml(htmlContent);
+        doc.setPageSize(QSizeF(pageWidth, contentHeight));
+    };
+
+    QTextDocument measureDoc;
+    configureDocument(measureDoc, buildReportHtml(QVector<int>(sectionTitles.size(), 0)));
+
+    QVector<int> resolvedPages(sectionTitles.size(), 0);
+    for (QTextBlock blk = measureDoc.begin(); blk.isValid(); blk = blk.next()) {
+        const QString text = blk.text().trimmed();
+        const int secIdx = sectionTitles.indexOf(text);
+        if (secIdx != -1) {
+            const qreal topY = measureDoc.documentLayout()->blockBoundingRect(blk).top();
+            const int pageNum = static_cast<int>(std::floor((topY + 1.0) / contentHeight)) + 1;
+            // Ignore the TOC entry on page 1; record the actual section heading page
+            if (pageNum > 1 && resolvedPages[secIdx] == 0) {
+                resolvedPages[secIdx] = pageNum;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Pass 2: Render Final Paginated PDF with Headers & Page Numbers
+    // -------------------------------------------------------------------------
+    QTextDocument finalDoc;
+    configureDocument(finalDoc, buildReportHtml(resolvedPages));
+
+    QPainter painter(&pdfWriter);
+    if (!painter.isActive()) {
+        QMessageBox::warning(this, "Export Error", "Could not initialize PDF writer for:\n" + filePath);
+        return;
+    }
+
+    const int totalPages = finalDoc.pageCount();
+    const QFont hfFont("Segoe UI", 8);
+
+    for (int page = 0; page < totalPages; ++page) {
+        if (page > 0) {
+            pdfWriter.newPage();
+        }
+
+        // Running Header
+        painter.save();
+        painter.setFont(hfFont);
+        painter.setPen(QColor(100, 116, 139));
+        painter.drawText(QRectF(0, 0, pageWidth, headerHeight - 12),
+                         Qt::AlignLeft | Qt::AlignVCenter,
+                         "Finance Manager — Comprehensive Database Report");
+        painter.drawText(QRectF(0, 0, pageWidth, headerHeight - 12),
+                         Qt::AlignRight | Qt::AlignVCenter,
+                         dateRangeStr);
+        painter.setPen(QPen(QColor(203, 213, 225), 1.0));
+        painter.drawLine(QPointF(0, headerHeight - 8), QPointF(pageWidth, headerHeight - 8));
+        painter.restore();
+
+        // Main Page Content
+        painter.save();
+        painter.translate(0, headerHeight - page * contentHeight);
+        const QRectF clipRect(0, page * contentHeight, pageWidth, contentHeight);
+        finalDoc.drawContents(&painter, clipRect);
+        painter.restore();
+
+        // Running Footer
+        painter.save();
+        painter.setFont(hfFont);
+        painter.setPen(QPen(QColor(203, 213, 225), 1.0));
+        painter.drawLine(QPointF(0, pageHeight - footerHeight + 6), QPointF(pageWidth, pageHeight - footerHeight + 6));
+        painter.setPen(QColor(100, 116, 139));
+        painter.drawText(QRectF(0, pageHeight - footerHeight + 10, pageWidth, footerHeight - 10),
+                         Qt::AlignLeft | Qt::AlignVCenter,
+                         "Generated " + generatedAt);
+        painter.drawText(QRectF(0, pageHeight - footerHeight + 10, pageWidth, footerHeight - 10),
+                         Qt::AlignRight | Qt::AlignVCenter,
+                         QString("Page %1 of %2").arg(page + 1).arg(totalPages));
+        painter.restore();
+    }
+
+    painter.end();
+
+    statusBar()->showMessage("PDF data report saved to " + filePath, 5000);
+    QMessageBox::information(this, "Print Data Report",
+                             QString("Data report exported successfully (%1 pages):\n\n%2")
+                                 .arg(totalPages)
+                                 .arg(filePath));
 }
 
 /**
@@ -1945,8 +2611,19 @@ void ExpenseFilterProxyModel::setFilteringEnabled(bool enabled)
     if (m_filteringEnabled == enabled) {
         return;
     }
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+    beginFilterChange();
+    m_filteringEnabled = enabled;
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#elif QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    beginFilterChange();
+    m_filteringEnabled = enabled;
+    invalidateRowsFilter();
+#else
     m_filteringEnabled = enabled;
     invalidateFilter();
+#endif
 }
 
 bool ExpenseFilterProxyModel::isFilteringEnabled() const
@@ -1954,8 +2631,23 @@ bool ExpenseFilterProxyModel::isFilteringEnabled() const
     return m_filteringEnabled;
 }
 
-void ExpenseFilterProxyModel::setFilterCriteria(bool useDateRange, const QDate &startDate, const QDate &endDate, bool filterProjects, const QSet<QString> &selectedProjects, bool filterCategories, const QSet<QString> &selectedCategories, double minAmount, double maxAmount, const QString &keyword)
+void ExpenseFilterProxyModel::setFilterCriteria(bool useDateRange,
+                                                const QDate &startDate,
+                                                const QDate &endDate,
+                                                bool filterProjects,
+                                                const QSet<QString> &selectedProjects,
+                                                bool filterCategories,
+                                                const QSet<QString> &selectedCategories,
+                                                double minAmount,
+                                                double maxAmount,
+                                                const QString &keyword)
 {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    if (m_filteringEnabled) {
+        beginFilterChange();
+    }
+#endif
+
     m_useDateRange = useDateRange;
     m_startDate = startDate;
     m_endDate = endDate;
@@ -1968,10 +2660,15 @@ void ExpenseFilterProxyModel::setFilterCriteria(bool useDateRange, const QDate &
     m_keyword = keyword.trimmed();
 
     if (m_filteringEnabled) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#elif QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+        invalidateRowsFilter();
+#else
         invalidateFilter();
+#endif
     }
 }
-
 bool ExpenseFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
 {
     if (!m_filteringEnabled || !sourceModel()) {
