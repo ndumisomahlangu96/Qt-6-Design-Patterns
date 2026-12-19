@@ -137,6 +137,7 @@ void MainWindow::setupMenuBar()
     connect(saveCurrentAction, &QAction::triggered, this, &MainWindow::onSaveCurrentFile);
 
     QAction *saveAction = new QAction(style->standardIcon(QStyle::SP_ArrowDown), "Save to File ...", this);
+    saveAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
     connect(saveAction, &QAction::triggered, this, &MainWindow::onSaveFile);
 
     QAction *exitAction = new QAction(style->standardIcon(QStyle::SP_DialogCloseButton), "Exit", this);
@@ -162,6 +163,10 @@ void MainWindow::setupMenuBar()
 
     QAction *statDistAction = new QAction(style->standardIcon(QStyle::SP_FileDialogInfoView), "Statistical Distribution", this);
     connect(statDistAction, &QAction::triggered, this, &MainWindow::onShowStatisticalDistribution);
+
+    QAction *selectedFilteredTotalAction = new QAction(style->standardIcon(QStyle::SP_DialogApplyButton),"Sum Selected (Filtered)",this);
+    selectedFilteredTotalAction->setToolTip("Calculate the sum of selected database records matching a filter function");
+    connect(selectedFilteredTotalAction, &QAction::triggered,this, &MainWindow::onCalculateSelectedFilteredAmount);
 
     anomalyDetectionAction = new QAction(style->standardIcon(QStyle::SP_MessageBoxWarning), "Anomaly Detection", this);
     anomalyDetectionAction->setCheckable(true);
@@ -211,6 +216,7 @@ void MainWindow::setupMenuBar()
     viewMenu->addSeparator();
 
     viewMenu->addAction(totalSpendingAction);
+    viewMenu->addAction(selectedFilteredTotalAction);
     viewMenu->addAction(statDistAction);
     viewMenu->addAction(anomalyDetectionAction);
 
@@ -238,6 +244,7 @@ void MainWindow::setupMenuBar()
 
     // Basic functions for data analysis.
     mainToolBar->addAction(totalSpendingAction);
+    mainToolBar->addAction(selectedFilteredTotalAction);
     mainToolBar->addAction(statsAction);
     mainToolBar->addAction(statDistAction);
     mainToolBar->addAction(anomalyDetectionAction);
@@ -1074,7 +1081,7 @@ ExpenseStats MainWindow::computeExpenseStats() const
     stats.iqr = stats.q3 - stats.q1;
 
     double sumSqDiff = 0.0;
-    for (double val : stats.sortedAmounts) {
+    for (double val : std::as_const(stats.sortedAmounts)) {
         const double diff = val - stats.mean;
         sumSqDiff += diff * diff;
     }
@@ -1085,7 +1092,7 @@ ExpenseStats MainWindow::computeExpenseStats() const
     stats.iqrUpperFence = stats.q3 + 1.5 * stats.iqr;
 
     constexpr double eps = 1e-9;
-    for (double val : stats.sortedAmounts) {
+    for (double val : std::as_const(stats.sortedAmounts)) {
         const bool isZOutlier = (stats.stdDev > eps) && (std::abs(val - stats.mean) > (2.0 * stats.stdDev + eps));
         const bool isIqrOutlier = val > (stats.iqrUpperFence + eps);
         if (isZOutlier || isIqrOutlier) {
@@ -1111,46 +1118,76 @@ void MainWindow::refreshAnomalyHighlighting()
 }
 
 /**
- * @brief Renders a live QChartView to a high-resolution QImage, even if its tab is hidden.
+ * @brief Renders the entire QChart via its QGraphicsScene at 2x resolution,
+ *        preventing viewport clipping even when the chart's tab or stack page is hidden.
  */
-QImage MainWindow::renderChartViewToImage(QChartView *chartView, const QSize &size)
+QImage MainWindow::renderChartViewToImage(QChartView *chartView, const QSize &logicalSize)
 {
-    QImage image(size, QImage::Format_ARGB32);
+    constexpr qreal scale = 2.0;
+    const QSize pixelSize(static_cast<int>(logicalSize.width() * scale),
+                          static_cast<int>(logicalSize.height() * scale));
+    QImage image(pixelSize, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::white);
 
-    if (!chartView || !chartView->chart()) {
+    if (!chartView || !chartView->chart() || !chartView->scene()) {
         return image;
     }
 
     QChart *chart = chartView->chart();
-    const QChart::AnimationOptions prevAnim = chart->animationOptions();
-    const QSize prevViewSize = chartView->size();
+    QGraphicsScene *scene = chartView->scene();
 
+    const QChart::AnimationOptions prevAnim = chart->animationOptions();
+    const QPointF prevPos = chart->pos();
+    const QRectF prevChartGeom = chart->geometry();
+    const QRectF prevSceneRect = scene->sceneRect();
+
+    const QRectF targetLogicalRect(QPointF(0, 0), QSizeF(logicalSize));
     chart->setAnimationOptions(QChart::NoAnimation);
-    chartView->resize(size);
-    chart->resize(size);
+    chart->setPos(0, 0);
+    chart->resize(logicalSize);
+    chart->setGeometry(targetLogicalRect);
+    if (chart->layout()) {
+        chart->layout()->invalidate();
+        chart->layout()->activate();
+    }
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    const QRectF sourceRect = chart->sceneBoundingRect().united(targetLogicalRect);
+    scene->setSceneRect(sourceRect);
 
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
-    chartView->render(&painter);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    scene->render(&painter,
+                  QRectF(0, 0, pixelSize.width(), pixelSize.height()),
+                  sourceRect,
+                  Qt::KeepAspectRatio);
     painter.end();
 
-    if (prevViewSize.isValid() && !prevViewSize.isEmpty()) {
-        chartView->resize(prevViewSize);
-        chart->resize(prevViewSize);
+    // Restore live Visual Dashboard geometry
+    chart->setPos(prevPos);
+    chart->setGeometry(prevChartGeom);
+    if (chart->layout()) {
+        chart->layout()->invalidate();
+        chart->layout()->activate();
     }
+    scene->setSceneRect(prevSceneRect);
     chart->setAnimationOptions(prevAnim);
+
     return image;
 }
 
 /**
- * @brief Builds an off-screen frequency histogram matching onShowStatisticalDistribution() and renders it to QImage.
+ * @brief Builds an off-screen frequency histogram matching onShowStatisticalDistribution()
+ *        and renders the complete chart via QGraphicsScene at 2x resolution.
  */
-QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const QSize &size)
+QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const QSize &logicalSize)
 {
-    QImage image(size, QImage::Format_ARGB32);
+    constexpr qreal scale = 2.0;
+    const QSize pixelSize(static_cast<int>(logicalSize.width() * scale),
+                          static_cast<int>(logicalSize.height() * scale));
+    QImage image(pixelSize, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::white);
 
     if (stats.count == 0) {
@@ -1173,7 +1210,7 @@ QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const 
         for (int i = 0; i < binCount; ++i) {
             const double low = stats.min + i * binWidth;
             const double high = (i == binCount - 1) ? stats.max : (low + binWidth);
-            binLabels << QString("R %1-%2").arg(low, 0, 'f', 0).arg(high, 0, 'f', 0);
+            binLabels << QString("R %1–%2").arg(low, 0, 'f', 0).arg(high, 0, 'f', 0);
         }
 
         for (double val : stats.sortedAmounts) {
@@ -1187,7 +1224,7 @@ QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const 
 
     QBarSet *freqSet = new QBarSet("Transaction Frequency");
     int maxFreq = 0;
-    for (int c : binCounts) {
+    for (int c : std::as_const(binCounts)) {
         *freqSet << c;
         if (c > maxFreq) {
             maxFreq = c;
@@ -1216,19 +1253,101 @@ QImage MainWindow::buildDistributionChartImage(const ExpenseStats &stats, const 
     histChart->addAxis(histAxisY, Qt::AlignLeft);
     histSeries->attachAxis(histAxisY);
 
-    QChartView histView(histChart);
-    histView.setRenderHint(QPainter::Antialiasing, true);
-    histView.resize(size);
-    histChart->resize(size);
+    const QRectF targetLogicalRect(QPointF(0, 0), QSizeF(logicalSize));
+    QGraphicsScene scene;
+    scene.addItem(histChart); // scene takes ownership of histChart
+    histChart->setPos(0, 0);
+    histChart->resize(logicalSize);
+    histChart->setGeometry(targetLogicalRect);
+    if (histChart->layout()) {
+        histChart->layout()->invalidate();
+        histChart->layout()->activate();
+    }
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    const QRectF sourceRect = histChart->sceneBoundingRect().united(targetLogicalRect);
+    scene.setSceneRect(sourceRect);
 
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
-    histView.render(&painter);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    scene.render(&painter,
+                 QRectF(0, 0, pixelSize.width(), pixelSize.height()),
+                 sourceRect,
+                 Qt::KeepAspectRatio);
     painter.end();
 
     return image;
+}
+
+/**
+ * @brief Queries selected records from the database and sums their amounts
+ *        for rows that satisfy the given filter function.
+ */
+double MainWindow::calculateSelectedAmountFromDatabase(const ExpenseFilterPredicate &predicate) const
+{
+    if (!ledgerView || !ledgerView->selectionModel() || !expenseProxyModel || !expenseModel || !db.isOpen()) {
+        return 0.0;
+    }
+
+    const QModelIndexList selectedRows = ledgerView->selectionModel()->selectedRows();
+    if (selectedRows.isEmpty()) {
+        return 0.0;
+    }
+
+    // Collect unique database IDs from the selected proxy -> source rows
+    QList<int> selectedIds;
+    selectedIds.reserve(selectedRows.size());
+
+    for (const QModelIndex &proxyIdx : selectedRows) {
+        const QModelIndex srcIdx = expenseProxyModel->mapToSource(proxyIdx);
+        if (!srcIdx.isValid()) {
+            continue;
+        }
+        const int id = expenseModel->data(expenseModel->index(srcIdx.row(), 0), Qt::EditRole).toInt();
+        if (id > 0 && !selectedIds.contains(id)) {
+            selectedIds.append(id);
+        }
+    }
+
+    if (selectedIds.isEmpty()) {
+        return 0.0;
+    }
+
+    // Build parameterized IN clause against the expenses table
+    QStringList placeholders;
+    placeholders.reserve(selectedIds.size());
+    for (int i = 0; i < selectedIds.size(); ++i) {
+        placeholders.append(QString(":id%1").arg(i));
+    }
+
+    const QString sql = QString(
+                            "SELECT e.id, e.date_val, p.name AS project_name, c.name AS category_name, e.description, e.amount "
+                            "FROM expenses e "
+                            "LEFT JOIN projects p ON e.project_id = p.id "
+                            "LEFT JOIN categories c ON e.category_id = c.id "
+                            "WHERE e.id IN (%1)").arg(placeholders.join(", "));
+
+    QSqlQuery query(db);
+    query.prepare(sql);
+    for (int i = 0; i < selectedIds.size(); ++i) {
+        query.bindValue(QString(":id%1").arg(i), selectedIds.at(i));
+    }
+
+    if (!query.exec()) {
+        return 0.0;
+    }
+
+    double filteredTotal = 0.0;
+    while (query.next()) {
+        const QSqlRecord rec = query.record();
+        if (!predicate || predicate(rec)) {
+            filteredTotal += rec.value("amount").toDouble();
+        }
+    }
+
+    return filteredTotal;
 }
 
 /**
@@ -1392,6 +1511,54 @@ void MainWindow::updateChart()
 
     updateFilterStatusLabel();
     refreshAnomalyHighlighting();
+}
+
+/**
+ * @brief Calculates and displays the total amount of selected database records
+ *        matching a filter function.
+ */
+void MainWindow::onCalculateSelectedFilteredAmount()
+{
+    if (!ledgerView || !ledgerView->selectionModel() || ledgerView->selectionModel()->selectedRows().isEmpty()) {
+        QMessageBox::information(this, "No Selection",
+                                 "Please select one or more records in the Ledger Reports tab first.");
+        return;
+    }
+
+    bool ok = false;
+    const double minAmount = QInputDialog::getDouble(
+        this,
+        "Filter Selected Records",
+        "Minimum amount filter (R):",
+        0.0,
+        0.0,
+        9999999.99,
+        2,
+        &ok);
+
+    if (!ok) {
+        return;
+    }
+
+    // Example filter function: include only selected DB records with amount >= minAmount
+    // (You can also check rec.value("category_name"), rec.value("project_name"), etc.)
+    ExpenseFilterPredicate filterFn = [minAmount](const QSqlRecord &rec) -> bool {
+        return rec.value("amount").toDouble() >= minAmount;
+    };
+
+    const double total = calculateSelectedAmountFromDatabase(filterFn);
+    const QString formattedTotal = QString::number(total, 'f', 2);
+
+    statusBar()->showMessage(
+        QString("Selected Filtered Amount (>= R %1): R %2")
+            .arg(QString::number(minAmount, 'f', 2), formattedTotal),
+        5000);
+
+    QMessageBox::information(
+        this,
+        "Selected Filtered Amount",
+        QString("Total amount for selected records matching filter (Amount >= R %1):\n\nR %2")
+            .arg(QString::number(minAmount, 'f', 2), formattedTotal));
 }
 
 /**
@@ -1688,7 +1855,7 @@ void MainWindow::onPrintDataReport()
     stats.iqr    = stats.q3 - stats.q1;
 
     double sumSqDiff = 0.0;
-    for (double val : stats.sortedAmounts) {
+    for (double val : std::as_const(stats.sortedAmounts)) {
         const double diff = val - stats.mean;
         sumSqDiff += diff * diff;
     }
@@ -1720,7 +1887,7 @@ void MainWindow::onPrintDataReport()
         QString reason;
     };
     QVector<AnomalyEntry> anomalies;
-    for (const ReportRecord &rec : records) {
+    for (const ReportRecord &rec : std::as_const(records)) {
         QString reason;
         if (isOutlier(rec.amount, &reason)) {
             stats.outlierCount++;
@@ -1764,11 +1931,14 @@ void MainWindow::onPrintDataReport()
         updateChart();
     }
 
-    const QSize chartSize(920, 480);
-    const QImage pieImage  = renderChartViewToImage(pieChartView, chartSize);
-    const QImage lineImage = renderChartViewToImage(lineChartView, chartSize);
-    const QImage barImage  = renderChartViewToImage(barChartView, chartSize);
-    const QImage distImage = buildDistributionChartImage(stats, chartSize);
+    // Step 3: Capture All Visual Dashboard Graphs at proportions matching the UI
+    const QSize dashboardChartSize(1000, 460);
+    const QSize distChartSize(960, 520);
+
+    const QImage pieImage  = renderChartViewToImage(pieChartView, dashboardChartSize);
+    const QImage lineImage = renderChartViewToImage(lineChartView, dashboardChartSize);
+    const QImage barImage  = renderChartViewToImage(barChartView, dashboardChartSize);
+    const QImage distImage = buildDistributionChartImage(stats, distChartSize);
 
     if (wasFiltered) {
         expenseProxyModel->setFilteringEnabled(true);
@@ -1790,7 +1960,25 @@ void MainWindow::onPrintDataReport()
     const qreal headerHeight  = 55.0;
     const qreal footerHeight  = 45.0;
     const qreal contentHeight = pageHeight - headerHeight - footerHeight;
-    const int chartDisplayW   = static_cast<int>(pageWidth * 0.94);
+
+    auto fitChartSize = [&](const QSize &logicalSize, qreal maxW, qreal maxH) -> QSize {
+        const qreal aspect = static_cast<qreal>(logicalSize.width()) / logicalSize.height();
+        qreal w = maxW;
+        qreal h = w / aspect;
+        if (h > maxH) {
+            h = maxH;
+            w = h * aspect;
+        }
+        return QSize(static_cast<int>(std::floor(w)), static_cast<int>(std::floor(h)));
+    };
+
+    const qreal maxChartW = pageWidth * 0.94;
+    const QSize dashboardDisplay = fitChartSize(dashboardChartSize, maxChartW, contentHeight * 0.72);
+    const QSize distDisplay      = fitChartSize(distChartSize, maxChartW, contentHeight * 0.65);
+
+    // -------------------------------------------------------------------------
+    // 5. Build HTML Template with TOC Placeholders
+    // -------------------------------------------------------------------------
 
     // -------------------------------------------------------------------------
     // 5. Build HTML Template with TOC Placeholders
@@ -1849,14 +2037,18 @@ void MainWindow::onPrintDataReport()
         html += "<h2>Table of Contents</h2>";
         html += "<table class='toc-table'>";
         html += "<tr><th style='width:85%;'>Section</th><th class='num' style='width:15%;'>Page</th></tr>";
-        for (int i = 0; i < sectionTitles.size(); ++i) {
-            const QString pageLabel = (i < sectionPages.size() && sectionPages[i] > 0)
-            ? QString::number(sectionPages[i])
-            : "—";
-            html += QString("<tr><td>%1</td><td class='num'><b>%2</b></td></tr>")
-                        .arg(sectionTitles[i].toHtmlEscaped(), pageLabel);
+        for (qsizetype i = 0; i < sectionTitles.size(); ++i) {
+            QString pageLabel = QStringLiteral("&mdash;");
+            if (i < sectionPages.size()) {
+                const int pageNumber = sectionPages.at(i);
+                if (pageNumber > 0) {
+                    pageLabel = QString::number(pageNumber);
+                }
+            }
+            html += QStringLiteral("<tr><td>%1</td><td class='num'><b>%2</b></td></tr>")
+                        .arg(sectionTitles.at(i).toHtmlEscaped(), pageLabel);
         }
-        html += "</table>";
+        html += QStringLiteral("</table>");
 
         // --- Section 1: Executive Summary & Total Spending ---
         html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[0].toHtmlEscaped());
@@ -1927,7 +2119,9 @@ void MainWindow::onPrintDataReport()
                     .arg(stats.median, 0, 'f', 2)
                     .arg(stats.stdDev, 0, 'f', 2)
                     .arg(stats.iqr, 0, 'f', 2);
-        html += QString("<div class='chart-box'><img src='report://dist' width='%1' /></div>").arg(chartDisplayW);
+        html += QString("<div class='chart-box'><img src='report://dist' width='%1' height='%2' /></div>")
+                    .arg(distDisplay.width())
+                    .arg(distDisplay.height());
 
         // --- Section 4: Anomaly Detection ---
         html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[3].toHtmlEscaped());
@@ -1946,7 +2140,7 @@ void MainWindow::onPrintDataReport()
         } else {
             html += "<table><thead><tr><th>Date</th><th>Project / Site</th><th>Category</th><th>Description</th>"
                     "<th class='num'>Amount</th><th>Trigger Reason</th></tr></thead><tbody>";
-            for (const AnomalyEntry &a : anomalies) {
+            for (const AnomalyEntry &a : std::as_const(anomalies)) {
                 html += QString("<tr class='outlier'><td>%1</td><td>%2</td><td>%3</td><td>%4</td>"
                                 "<td class='num'>R %5</td><td>%6</td></tr>")
                             .arg(a.rec.date.toHtmlEscaped(),
@@ -1962,14 +2156,21 @@ void MainWindow::onPrintDataReport()
         // --- Section 5: Visual Dashboard Graphs ---
         html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[4].toHtmlEscaped());
         html += "<h3>5.1 Expenses by Category (Pie Chart)</h3>";
-        html += QString("<div class='chart-box'><img src='report://pie' width='%1' /></div>").arg(chartDisplayW);
+        html += QString("<div class='chart-box'><img src='report://pie' width='%1' height='%2' /></div>")
+                    .arg(dashboardDisplay.width())
+                    .arg(dashboardDisplay.height());
 
+        html += "<div class='page-break'></div>";
         html += "<h3>5.2 Cash Flow Over Time (Line Chart)</h3>";
-        html += QString("<div class='chart-box'><img src='report://line' width='%1' /></div>").arg(chartDisplayW);
+        html += QString("<div class='chart-box'><img src='report://line' width='%1' height='%2' /></div>")
+                    .arg(dashboardDisplay.width())
+                    .arg(dashboardDisplay.height());
 
         html += "<div class='page-break'></div>";
         html += "<h3>5.3 Expenses Grouped by Project &amp; Category (Stacked Bar Chart)</h3>";
-        html += QString("<div class='chart-box'><img src='report://bar' width='%1' /></div>").arg(chartDisplayW);
+        html += QString("<div class='chart-box'><img src='report://bar' width='%1' height='%2' /></div>")
+                    .arg(dashboardDisplay.width())
+                    .arg(dashboardDisplay.height());
 
         // --- Section 6: Complete Ledger Report ---
         html += QString("<div class='page-break'></div><h2>%1</h2>").arg(sectionTitles[5].toHtmlEscaped());
@@ -2458,7 +2659,7 @@ void MainWindow::onShowStatisticalDistribution()
 
     QBarSet *freqSet = new QBarSet("Transaction Frequency");
     int maxFreq = 0;
-    for (int c : binCounts) {
+    for (int c : std::as_const(binCounts)) {
         *freqSet << c;
         if (c > maxFreq) maxFreq = c;
     }

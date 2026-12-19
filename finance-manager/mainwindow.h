@@ -78,6 +78,16 @@
 #include <QPageLayout>
 #include <QMarginsF>
 #include <QFileInfo>
+#include <QGraphicsScene>
+#include <QGraphicsLayout>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+
+#include <functional>
+#include <QSqlRecord>
 
 /**
  * @brief Container for descriptive, distributional, and anomaly-detection statistics.
@@ -248,6 +258,8 @@ private slots:
     void onChartTypeChanged(int index);
     void updateChart();
 
+    void onCalculateSelectedFilteredAmount();
+
 private:
     // --- Database & Models ---
     QString currentFilePath;
@@ -334,5 +346,9 @@ private:
     // --- PDF Report Helpers ---
     QImage renderChartViewToImage(QChartView *chartView, const QSize &size);
     QImage buildDistributionChartImage(const ExpenseStats &stats, const QSize &size);
+
+    using ExpenseFilterPredicate = std::function<bool(const QSqlRecord &record)>;
+
+    double calculateSelectedAmountFromDatabase(const ExpenseFilterPredicate &predicate) const;
 };
 #endif // MAINWINDOW_H
