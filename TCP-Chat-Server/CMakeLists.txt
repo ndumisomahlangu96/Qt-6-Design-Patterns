@@ -11,6 +11,7 @@ qt_add_executable(TCP-Chat-Server
     dialog.cpp
     dialog.h
     dialog.ui
+    server.h server.cpp
 )
 
 target_link_libraries(TCP-Chat-Server
