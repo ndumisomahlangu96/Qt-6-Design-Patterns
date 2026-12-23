@@ -2,6 +2,9 @@
 #define DIALOG_H
 
 #include <QDialog>
+#include <QPushButton>
+#include <QMessageBox>
+#include "server.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -22,7 +25,17 @@ private slots:
 
     void on_pushButtonStop_clicked();
 
+    void next();
+    void back();
+    void changed();
+
 private:
     Ui::Dialog *ui;
+    QPushButton *pushButtonBack = nullptr;
+    QPushButton *pushButtonNext = nullptr;
+    Server server;
+
+    void init();
+    void enableButtons();
 };
 #endif // DIALOG_H
